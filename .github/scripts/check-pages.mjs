@@ -6,25 +6,46 @@ const api = `https://api.github.com/repos/${repository}`;
 const pages = "https://dizzle0987.github.io/jannik-sinner-calendar/";
 const issueTitle = "Italian Tennis Calendar: pubblicazione Pages non aggiornata";
 const files = [["index.html", pages], ["calendar.ics", `${pages}calendar.ics`]];
+const checkedOutSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+async function readGitHub(path, accept, readBody) {
+  for (let attempt = 0; ; attempt++) {
+    let response;
+    try {
+      response = await fetch(`${api}/${path}`, {
+        headers: {
+          Accept: accept,
+          Authorization: `Bearer ${process.env.GH_TOKEN}`,
+          "Cache-Control": "no-cache",
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok) return await readBody(response);
+    } catch (error) {
+      if (attempt === 2) throw error;
+      console.warn(`Lettura GitHub di ${path}: ${error.message}. Riprovo.`);
+    }
+
+    if (response && !response.ok) {
+      const message = `Lettura GitHub di ${path}: HTTP ${response.status}`;
+      await response.body?.cancel();
+      if (attempt === 2 || (response.status < 500 && response.status !== 429)) throw new Error(message);
+      console.warn(`${message}. Riprovo.`);
+    }
+    await delay(2_000 * (attempt + 1));
+  }
+}
 
 async function head() {
-  const response = await fetch(`${api}/git/ref/heads/main`, {
-    headers: {
-      Authorization: `Bearer ${process.env.GH_TOKEN}`,
-      "Cache-Control": "no-cache",
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!response.ok) throw new Error(`Lettura di main: HTTP ${response.status}`);
-  return (await response.json()).object.sha;
+  const ref = await readGitHub("git/ref/heads/main", "application/vnd.github+json", response => response.json());
+  return ref.object.sha;
 }
 
 async function verifyFile(sha, file, url, attempt) {
-  const expected = await fetch(`https://raw.githubusercontent.com/${repository}/${sha}/${file}`, {
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!expected.ok) throw new Error(`Lettura di ${file} su main: HTTP ${expected.status}`);
-  const expectedBytes = Buffer.from(await expected.arrayBuffer());
+  const expectedBytes = sha === checkedOutSha
+    ? execFileSync("git", ["show", `${sha}:${file}`])
+    : await readGitHub(`contents/${file}?ref=${sha}`, "application/vnd.github.raw+json",
+      async response => Buffer.from(await response.arrayBuffer()));
   try {
     const response = await fetch(`${url}?pages-health=${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}-${attempt}`, {
       headers: { "Cache-Control": "no-cache" },
